@@ -1210,3 +1210,576 @@ Launcher Android TV personnalisé pour Bbox 4K Bouygues.
 ./gradlew assembleDebug
 adb connect <IP_BOX>:5555
 adb install -r app/build/outputs/apk/debug/app-debug.apk
+
+EOF
+
+# ============ V2 : tableau de bord ============
+sed -i 's/versionCode = 1/versionCode = 2/; s/versionName = "1.0"/versionName = "2.0"/' "$APP/build.gradle.kts"
+sed -i 's|<activity android:name=".SettingsActivity"|<activity android:name=".AppsActivity" android:exported="false" android:screenOrientation="landscape" />\n        <activity android:name=".SettingsActivity"|' "$SRC/AndroidManifest.xml"
+
+cat > "$JAVA/Favorites.kt" <<'EOF'
+package com.mys.launcher
+
+import android.content.Context
+
+object Favorites {
+    private fun prefs(c: Context) = c.getSharedPreferences("mys", Context.MODE_PRIVATE)
+    fun get(c: Context): List<String> =
+        (prefs(c).getString("favorites", "") ?: "").split(",").filter { it.isNotBlank() }
+
+    /** Retourne true si l'application vient d'être ajoutée. */
+    fun toggle(c: Context, pkg: String): Boolean {
+        val list = get(c).toMutableList()
+        val added = !list.remove(pkg)
+        if (added) list.add(pkg)
+        prefs(c).edit().putString("favorites", list.joinToString(",")).apply()
+        return added
+    }
+}
+EOF
+
+cat > "$JAVA/AppGridAdapter.kt" <<'EOF'
+package com.mys.launcher
+
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ImageView
+import android.widget.TextView
+import androidx.recyclerview.widget.RecyclerView
+
+class AppGridAdapter(
+    private var apps: List<AppInfo> = emptyList(),
+    private val onLongClick: (AppInfo) -> Unit,
+    private val onClick: (AppInfo) -> Unit
+) : RecyclerView.Adapter<AppGridAdapter.VH>() {
+
+    class VH(view: View) : RecyclerView.ViewHolder(view) {
+        val icon: ImageView = view.findViewById(R.id.app_icon)
+        val name: TextView = view.findViewById(R.id.app_name)
+    }
+
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) = VH(
+        LayoutInflater.from(parent.context).inflate(R.layout.item_app, parent, false)
+    )
+
+    override fun onBindViewHolder(holder: VH, position: Int) {
+        val app = apps[position]
+        holder.name.text = app.name
+        holder.icon.setImageDrawable(app.icon)
+        holder.itemView.setOnClickListener { onClick(app) }
+        holder.itemView.setOnLongClickListener { onLongClick(app); true }
+    }
+
+    override fun getItemCount() = apps.size
+    fun submit(newList: List<AppInfo>) { apps = newList; notifyDataSetChanged() }
+}
+EOF
+
+sed -e 's/class MainActivity/class AppsActivity/' -e 's/this@MainActivity/this@AppsActivity/' \
+    -e 's/AppGridAdapter(emptyList()) { launchApp(it) }/AppGridAdapter(emptyList(), { fav(it) }) { launchApp(it) }/' \
+    -e 's/    private fun refresh() {/    private fun fav(app: AppInfo) {\n        val added = Favorites.toggle(this, app.packageName)\n        Toast.makeText(this, app.name + if (added) " ajoutée aux favoris" else " retirée des favoris", Toast.LENGTH_SHORT).show()\n    }\n\n    private fun refresh() {/' \
+    "$JAVA/MainActivity.kt" > "$JAVA/AppsActivity.kt"
+
+cat > "$JAVA/Data.kt" <<'EOF'
+package com.mys.launcher
+
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+import java.util.concurrent.TimeUnit
+
+data class Game(
+    val league: String, val rank: Int, val kickoff: Date,
+    val home: String, val away: String, val homeLogo: String, val awayLogo: String,
+    val homeScore: String, val awayScore: String, val state: String, val type: String, val clock: String
+)
+
+data class Weather(val now: String, val details: String, val days: String)
+data class Prayer(val name: String, val time: String)
+
+object Data {
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS).build()
+
+    private val leagues = listOf(
+        "eng.1" to "Premier League", "esp.1" to "Liga", "ita.1" to "Serie A", "fra.1" to "Ligue 1",
+        "ger.1" to "Bundesliga", "uefa.champions" to "Champions League",
+        "uefa.europa" to "Europa League", "mar.1" to "Botola Pro"
+    )
+
+    private fun json(url: String, params: Map<String, String>): JSONObject {
+        val b = url.toHttpUrl().newBuilder()
+        params.forEach { (k, v) -> b.addQueryParameter(k, v) }
+        client.newCall(Request.Builder().url(b.build()).build()).execute().use {
+            if (!it.isSuccessful) throw Exception("HTTP ${it.code}")
+            return JSONObject(it.body!!.string())
+        }
+    }
+
+    fun prayers(city: String, country: String, method: Int): List<Prayer> {
+        val t = json("https://api.aladhan.com/v1/timingsByCity",
+            mapOf("city" to city, "country" to country, "method" to method.toString()))
+            .getJSONObject("data").getJSONObject("timings")
+        return listOf("Fajr" to "Fajr", "Dhuhr" to "Dohr", "Asr" to "Asr", "Maghrib" to "Maghrib", "Isha" to "Isha")
+            .map { Prayer(it.second, t.getString(it.first).take(5)) }
+    }
+
+    private fun label(code: Int) = when (code) {
+        0 -> "☀ Dégagé"
+        1, 2 -> "⛅ Peu nuageux"
+        3 -> "☁ Couvert"
+        45, 48 -> "🌫 Brouillard"
+        in 51..67, in 80..82 -> "🌧 Pluie"
+        in 71..77, 85, 86 -> "❄ Neige"
+        in 95..99 -> "⛈ Orage"
+        else -> "—"
+    }
+
+    fun weather(city: String): Weather {
+        val place = json("https://geocoding-api.open-meteo.com/v1/search",
+            mapOf("name" to city, "count" to "1", "language" to "fr"))
+            .getJSONArray("results").getJSONObject(0)
+        val r = json("https://api.open-meteo.com/v1/forecast", mapOf(
+            "latitude" to place.getDouble("latitude").toString(),
+            "longitude" to place.getDouble("longitude").toString(),
+            "current" to "temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code",
+            "daily" to "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
+            "timezone" to "auto", "forecast_days" to "5"
+        ))
+        val c = r.getJSONObject("current")
+        val d = r.getJSONObject("daily")
+        val parser = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val dayName = SimpleDateFormat("EEE", Locale.FRANCE)
+        val days = (0 until d.getJSONArray("time").length()).joinToString("\n") { i ->
+            val day = dayName.format(parser.parse(d.getJSONArray("time").getString(i))!!)
+            "$day  ${label(d.getJSONArray("weather_code").getInt(i))}  " +
+                "${d.getJSONArray("temperature_2m_min").getDouble(i).toInt()}° / " +
+                "${d.getJSONArray("temperature_2m_max").getDouble(i).toInt()}°  " +
+                "💧${d.getJSONArray("precipitation_probability_max").optInt(i)}%"
+        }
+        return Weather(
+            "${c.getDouble("temperature_2m").toInt()}°C  ${label(c.getInt("weather_code"))}",
+            "Ressenti ${c.getDouble("apparent_temperature").toInt()}° • Humidité ${c.getInt("relative_humidity_2m")}% • " +
+                "Vent ${c.getDouble("wind_speed_10m").toInt()} km/h",
+            days
+        )
+    }
+
+    /** Matchs d'hier à J+6, classés par compétition puis par heure. */
+    fun games(): List<Game> {
+        val day = SimpleDateFormat("yyyyMMdd", Locale.US)
+        val cal = Calendar.getInstance().apply { add(Calendar.DATE, -1) }
+        val from = day.format(cal.time)
+        cal.add(Calendar.DATE, 7)
+        val range = "$from-${day.format(cal.time)}"
+        val iso = SimpleDateFormat("yyyy-MM-dd'T'HH:mm'Z'", Locale.US)
+        iso.timeZone = TimeZone.getTimeZone("UTC")
+        var failures = 0
+        val all = leagues.flatMapIndexed { rank, (code, name) ->
+            try {
+                val events = json("https://site.api.espn.com/apis/site/v2/sports/soccer/$code/scoreboard",
+                    mapOf("dates" to range)).getJSONArray("events")
+                (0 until events.length()).mapNotNull { i ->
+                    val e = events.getJSONObject(i)
+                    val status = e.getJSONObject("status")
+                    val type = status.getJSONObject("type")
+                    val sides = e.getJSONArray("competitions").getJSONObject(0).getJSONArray("competitors")
+                    val list = (0 until sides.length()).map { sides.getJSONObject(it) }
+                    val h = list.firstOrNull { it.getString("homeAway") == "home" } ?: return@mapNotNull null
+                    val a = list.firstOrNull { it.getString("homeAway") == "away" } ?: return@mapNotNull null
+                    Game(
+                        name, rank, iso.parse(e.getString("date"))!!,
+                        h.getJSONObject("team").getString("displayName"),
+                        a.getJSONObject("team").getString("displayName"),
+                        h.getJSONObject("team").optString("logo"),
+                        a.getJSONObject("team").optString("logo"),
+                        h.optString("score"), a.optString("score"),
+                        type.getString("state"), type.optString("name"), status.optString("displayClock")
+                    )
+                }
+            } catch (e: Exception) { failures++; emptyList<Game>() }
+        }
+        if (failures == leagues.size) throw Exception("Scores indisponibles")
+        return all.sortedWith(compareBy<Game>({ it.rank }, { it.kickoff }))
+    }
+
+    private val bigClubs = listOf("Real Madrid", "Barcelona", "Paris Saint-Germain", "Marseille",
+        "Manchester City", "Manchester United", "Liverpool", "Arsenal", "Chelsea", "Bayern",
+        "Dortmund", "Juventus", "Internazionale", "AC Milan", "Napoli", "Atlético", "Wydad", "Raja")
+
+    fun bigMatch(games: List<Game>): Game? {
+        val open = games.filter { it.state != "post" && "POSTPONED" !in it.type && "CANCEL" !in it.type }
+        return open.ifEmpty { games }.maxByOrNull { g ->
+            bigClubs.count { g.home.contains(it) || g.away.contains(it) } * 100 +
+                (if (g.league == "Champions League") 50 else 20 - g.rank)
+        }
+    }
+}
+EOF
+
+cat > "$JAVA/MainActivity.kt" <<'EOF'
+package com.mys.launcher
+
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
+import android.os.Bundle
+import android.view.Gravity
+import android.view.View
+import android.widget.*
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import coil.load
+import kotlinx.coroutines.*
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+class MainActivity : AppCompatActivity() {
+
+    private val gold = Color.parseColor("#D4AF37")
+    private val green = Color.parseColor("#3FD07A")
+    private val red = Color.parseColor("#FF5A5A")
+    private val grey = Color.parseColor("#A8ADB7")
+
+    private lateinit var clock: TextView
+    private lateinit var nextPrayer: TextView
+    private lateinit var prayerList: TextView
+    private lateinit var weatherNow: TextView
+    private lateinit var weatherDetails: TextView
+    private lateinit var homeLogo: ImageView
+    private lateinit var awayLogo: ImageView
+    private lateinit var bigTitle: TextView
+    private lateinit var bigScore: TextView
+    private lateinit var bigInfo: TextView
+    private lateinit var scores: LinearLayout
+    private lateinit var dock: LinearLayout
+
+    private var prayers: List<Prayer> = emptyList()
+    private var big: Game? = null
+    private val jobs = mutableListOf<Job>()
+
+    private val prefs by lazy { getSharedPreferences("mys", MODE_PRIVATE) }
+    private val city get() = prefs.getString("city", "Paris")!!
+    private val country get() = prefs.getString("country", "France")!!
+    private val method get() = prefs.getInt("method", 12)
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun shape(color: String, stroke: Int? = null) = GradientDrawable().apply {
+        setColor(Color.parseColor(color))
+        cornerRadius = dp(14).toFloat()
+        if (stroke != null) setStroke(dp(2), stroke)
+    }
+
+    private fun focusBg() = StateListDrawable().apply {
+        addState(intArrayOf(android.R.attr.state_focused), shape("#F0342B12", gold))
+        addState(intArrayOf(), shape("#D914161C"))
+    }
+
+    private fun text(value: String, size: Float, color: Int = Color.WHITE, bold: Boolean = false) =
+        TextView(this).apply {
+            text = value
+            textSize = size
+            setTextColor(color)
+            if (bold) typeface = Typeface.DEFAULT_BOLD
+        }
+
+    private fun box(vertical: Boolean) = LinearLayout(this).apply {
+        orientation = if (vertical) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+    }
+
+    private fun card() = box(true).apply {
+        background = focusBg()
+        setPadding(dp(14), dp(10), dp(14), dp(10))
+        isFocusable = true
+        isClickable = true
+    }
+
+    private fun button(label: String, action: () -> Unit) = text(label, 14f).apply {
+        background = focusBg()
+        setPadding(dp(16), dp(8), dp(16), dp(8))
+        isFocusable = true
+        isClickable = true
+        setOnClickListener { action() }
+    }
+
+    private fun gap() = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(8) }
+
+    private fun column(weight: Float) = LinearLayout.LayoutParams(0, -1, weight).apply { marginEnd = dp(10) }
+
+    private fun open(cls: Class<*>) = startActivity(Intent(this, cls))
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val root = box(true).apply {
+            setPadding(dp(24), dp(16), dp(24), dp(16))
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#101A2E"), Color.BLACK, Color.parseColor("#0B2416"))
+            )
+        }
+
+        val top = box(false).apply { gravity = Gravity.CENTER_VERTICAL }
+        top.addView(text("MY-S TV", 18f, gold, true), LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(20) })
+        top.addView(button("Sport") { open(FootballActivity::class.java) }, gap())
+        top.addView(button("Applications") { open(AppsActivity::class.java) }, gap())
+        top.addView(button("Ville et prières") { askCity() }, gap())
+        top.addView(button("Paramètres") { open(SettingsActivity::class.java) }, gap())
+        clock = text("", 16f, Color.WHITE, true).apply { gravity = Gravity.END }
+        top.addView(clock, LinearLayout.LayoutParams(0, -2, 1f))
+        root.addView(top)
+
+        val middle = box(false)
+        val left = box(true)
+
+        val prayerCard = card()
+        prayerCard.addView(text("☾ Prières", 15f, gold, true))
+        nextPrayer = text("Chargement…", 16f, Color.WHITE, true)
+        prayerList = text("", 13f, grey)
+        prayerCard.addView(nextPrayer)
+        prayerCard.addView(prayerList)
+        prayerCard.setOnClickListener { askCity() }
+        left.addView(prayerCard, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(10) })
+
+        val weatherCard = card()
+        weatherCard.addView(text("Météo", 15f, gold, true))
+        weatherNow = text("Chargement…", 20f, Color.WHITE, true)
+        weatherDetails = text("", 12f, grey)
+        weatherCard.addView(weatherNow)
+        weatherCard.addView(weatherDetails)
+        left.addView(weatherCard, LinearLayout.LayoutParams(-1, 0, 1f))
+        middle.addView(left, column(1f))
+
+        val match = card().apply { gravity = Gravity.CENTER }
+        match.addView(text("MATCH DE LA SEMAINE", 14f, gold, true).apply { gravity = Gravity.CENTER })
+        val logos = box(false).apply { gravity = Gravity.CENTER }
+        homeLogo = ImageView(this)
+        awayLogo = ImageView(this)
+        bigScore = text("", 34f, Color.WHITE, true).apply { gravity = Gravity.CENTER }
+        logos.addView(homeLogo, LinearLayout.LayoutParams(dp(80), dp(80)))
+        logos.addView(bigScore, LinearLayout.LayoutParams(0, -2, 1f))
+        logos.addView(awayLogo, LinearLayout.LayoutParams(dp(80), dp(80)))
+        match.addView(logos, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16); bottomMargin = dp(12) })
+        bigTitle = text("Chargement…", 17f, Color.WHITE, true).apply { gravity = Gravity.CENTER }
+        bigInfo = text("", 13f, grey).apply { gravity = Gravity.CENTER }
+        match.addView(bigTitle)
+        match.addView(bigInfo)
+        match.setOnClickListener { open(FootballActivity::class.java) }
+        middle.addView(match, column(1.7f))
+
+        scores = box(true).apply { setPadding(dp(2), dp(2), dp(2), dp(2)) }
+        middle.addView(ScrollView(this).apply { addView(scores) }, LinearLayout.LayoutParams(0, -1, 1.2f))
+        root.addView(middle, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(12) })
+
+        dock = box(false)
+        root.addView(
+            HorizontalScrollView(this).apply { addView(dock) },
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) }
+        )
+        setContentView(root)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        every(1_000) { tick() }
+        every(60_000) { loadGames() }
+        every(30 * 60_000L) { loadWeather(); loadPrayers() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        loadDock()
+    }
+
+    override fun onStop() {
+        jobs.forEach { it.cancel() }
+        jobs.clear()
+        super.onStop()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        // Écran d'accueil : la touche retour ne fait rien.
+    }
+
+    private fun every(ms: Long, block: suspend () -> Unit) {
+        jobs += lifecycleScope.launch { while (isActive) { block(); delay(ms) } }
+    }
+
+    private suspend fun <T> io(block: () -> T): T? = try {
+        withContext(Dispatchers.IO) { block() }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun tick() {
+        clock.text = SimpleDateFormat("HH:mm\nEEEE d MMMM", Locale.FRANCE).format(Date())
+        updateNextPrayer()
+        updateCountdown()
+    }
+
+    private suspend fun loadPrayers() {
+        val result = io { Data.prayers(city, country, method) }
+        if (result == null) {
+            if (prayers.isEmpty()) nextPrayer.text = "Horaires indisponibles"
+            return
+        }
+        prayers = result
+        prayerList.text = result.joinToString("\n") { "${it.name}   ${it.time}" }
+        updateNextPrayer()
+    }
+
+    private fun updateNextPrayer() {
+        if (prayers.isEmpty()) return
+        val now = Calendar.getInstance()
+        val seconds = now.get(Calendar.HOUR_OF_DAY) * 3600 + now.get(Calendar.MINUTE) * 60 + now.get(Calendar.SECOND)
+        fun at(p: Prayer) = p.time.substringBefore(":").toInt() * 3600 + p.time.substringAfter(":").toInt() * 60
+        val next = prayers.firstOrNull { at(it) > seconds } ?: prayers.first()
+        val left = (at(next) - seconds + 86400) % 86400
+        nextPrayer.text = "%s %s  (dans %d:%02d:%02d)".format(next.name, next.time, left / 3600, left % 3600 / 60, left % 60)
+    }
+
+    private suspend fun loadWeather() {
+        val w = io { Data.weather(city) }
+        if (w == null) {
+            weatherNow.text = "Météo indisponible"
+            weatherDetails.text = ""
+            return
+        }
+        weatherNow.text = w.now
+        weatherDetails.text = "$city\n${w.details}\n${w.days}"
+    }
+
+    private fun hour(d: Date) = SimpleDateFormat("EEE d MMM HH:mm", Locale.FRANCE).format(d)
+
+    private fun status(g: Game): Pair<String, Int> = when {
+        "POSTPONED" in g.type -> "REPORTÉ" to grey
+        "CANCEL" in g.type -> "ANNULÉ" to grey
+        g.type == "STATUS_HALFTIME" -> "MI-TEMPS" to green
+        g.state == "in" -> "EN DIRECT ${g.clock}" to green
+        g.state == "post" -> "TERMINÉ" to red
+        else -> hour(g.kickoff) to grey
+    }
+
+    private fun scoreText(g: Game) =
+        if (g.state == "pre" || "POSTPONED" in g.type || "CANCEL" in g.type) "vs" else "${g.homeScore} - ${g.awayScore}"
+
+    private suspend fun loadGames() {
+        val games = io { Data.games() }
+        if (games == null) {
+            big = null
+            scores.removeAllViews()
+            scores.addView(button("Scores indisponibles") { open(FootballActivity::class.java) })
+            bigTitle.text = "Données indisponibles"
+            bigScore.text = ""
+            bigInfo.text = ""
+            homeLogo.setImageDrawable(null)
+            awayLogo.setImageDrawable(null)
+            return
+        }
+        val g = Data.bigMatch(games)
+        big = g
+        if (g == null) {
+            bigTitle.text = "Aucun match programmé"
+        } else {
+            homeLogo.load(g.homeLogo)
+            awayLogo.load(g.awayLogo)
+            bigTitle.text = "${g.home} — ${g.away}"
+            bigScore.text = scoreText(g)
+            bigScore.setTextColor(if (g.state == "pre") Color.WHITE else status(g).second)
+            updateCountdown()
+        }
+
+        // En direct d'abord, puis les matchs du jour.
+        val today = SimpleDateFormat("yyyyMMdd", Locale.US)
+        val shown = games.filter { it.state == "in" || today.format(it.kickoff) == today.format(Date()) }
+            .sortedBy { if (it.state == "in") 0 else 1 }
+        val focused = scores.indexOfChild(scores.findFocus())
+        scores.removeAllViews()
+        if (shown.isEmpty()) scores.addView(button("Aucun match aujourd'hui") { open(FootballActivity::class.java) })
+        shown.forEach { m ->
+            val (label, color) = status(m)
+            val row = card()
+            row.addView(text("${m.home}  ${scoreText(m)}  ${m.away}", 13f, if (m.state == "pre") Color.WHITE else color, true))
+            row.addView(text("${m.league} • $label", 11f, color))
+            scores.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+        }
+        if (focused >= 0) scores.getChildAt(minOf(focused, scores.childCount - 1))?.requestFocus()
+    }
+
+    private fun updateCountdown() {
+        val g = big ?: return
+        val (label, _) = status(g)
+        val left = (g.kickoff.time - System.currentTimeMillis()) / 1000
+        bigInfo.text = if (g.state == "pre" && left > 0 && "POSTPONED" !in g.type && "CANCEL" !in g.type)
+            "${g.league} • $label\nCoup d'envoi dans %d j %02d:%02d:%02d".format(
+                left / 86400, left % 86400 / 3600, left % 3600 / 60, left % 60)
+        else "${g.league} • $label"
+    }
+
+    private fun loadDock() {
+        val favorites = Favorites.get(this)
+        val focused = dock.indexOfChild(dock.findFocus())
+        dock.removeAllViews()
+        favorites.forEach { pkg ->
+            val intent = packageManager.getLeanbackLaunchIntentForPackage(pkg)
+                ?: packageManager.getLaunchIntentForPackage(pkg) ?: return@forEach
+            val info = try { packageManager.getApplicationInfo(pkg, 0) } catch (e: Exception) { return@forEach }
+            val item = button(packageManager.getApplicationLabel(info).toString()) {
+                try { startActivity(intent) } catch (e: Exception) {
+                    Toast.makeText(this, "Impossible de lancer l'application", Toast.LENGTH_SHORT).show()
+                }
+            }
+            val icon = packageManager.getApplicationIcon(info)
+            icon.setBounds(0, 0, dp(24), dp(24))
+            item.setCompoundDrawables(icon, null, null, null)
+            item.compoundDrawablePadding = dp(8)
+            item.gravity = Gravity.CENTER_VERTICAL
+            dock.addView(item, gap())
+        }
+        dock.addView(button(if (favorites.isEmpty()) "＋ Ajouter des favoris (appui long sur une appli)" else "⊞ Applications") {
+            open(AppsActivity::class.java)
+        })
+        dock.getChildAt(if (focused >= 0) minOf(focused, dock.childCount - 1) else -1)?.requestFocus()
+    }
+
+    private fun askCity() {
+        val form = box(true).apply { setPadding(dp(24), dp(8), dp(24), dp(8)) }
+        val cityInput = EditText(this).apply { setText(city); hint = "Ville"; isSingleLine = true }
+        val countryInput = EditText(this).apply { setText(country); hint = "Pays"; isSingleLine = true }
+        val methods = listOf(12 to "France (UOIF)", 3 to "Ligue islamique mondiale", 21 to "Maroc")
+        val spinner = Spinner(this)
+        spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, methods.map { it.second })
+        spinner.setSelection(methods.indexOfFirst { it.first == method }.coerceAtLeast(0))
+        listOf<View>(cityInput, countryInput, spinner).forEach { form.addView(it) }
+        AlertDialog.Builder(this).setTitle("Ville et calcul des prières").setView(form)
+            .setPositiveButton("Enregistrer") { _, _ ->
+                prefs.edit()
+                    .putString("city", cityInput.text.toString().trim())
+                    .putString("country", countryInput.text.toString().trim())
+                    .putInt("method", methods[spinner.selectedItemPosition].first)
+                    .apply()
+                prayers = emptyList()
+                prayerList.text = ""
+                nextPrayer.text = "Chargement…"
+                lifecycleScope.launch { loadPrayers(); loadWeather() }
+            }
+            .setNegativeButton("Annuler", null).show()
+    }
+}
+EOF
+echo "✅ Tableau de bord ajouté"
